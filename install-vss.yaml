@@ -1,0 +1,165 @@
+---
+# Nutanix NGT application-consistent snapshot (VSS-equivalent) setup for Linux guests
+#
+# What this playbook does:
+#   1. Confirms ngt_guest_agent.service is installed and running
+#   2. Creates /var/log/nutanix (log location used by the scripts)
+#   3. Deploys /usr/local/sbin/pre_freeze and /usr/local/sbin/post_thaw (root:root, 0700)
+#   4. Verifies the script permissions (equivalent of `ls -l /usr/local/sbin/`)
+#   5. Runs both scripts and checks that /var/log/nutanix/nutanix_quiesce.log was written
+#
+# Usage:
+#   ansible-playbook -i inventory nutanix_vss_quiesce.yml
+#   ansible-playbook -i inventory nutanix_vss_quiesce.yml -e "ngt_test_scripts=false"   # skip the test run
+#   ansible-playbook -i inventory nutanix_vss_quiesce.yml --check                       # dry run
+
+- name: Configure Nutanix NGT quiesce scripts (pre_freeze / post_thaw)
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    ngt_service_name: ngt_guest_agent.service
+    ngt_start_service_if_stopped: true   # set false to only report, not start
+    ngt_script_dir: /usr/local/sbin
+    ngt_log_dir: /var/log/nutanix
+    ngt_log_file: "{{ ngt_log_dir }}/nutanix_quiesce.log"
+    ngt_test_scripts: true               # run the scripts once to confirm logging works
+
+  tasks:
+
+    # ------------------------------------------------------------------
+    # 1. Check for the NGT service
+    # ------------------------------------------------------------------
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Fail if the NGT guest agent is not installed
+      ansible.builtin.assert:
+        that:
+          - ngt_service_name in ansible_facts.services
+        fail_msg: "{{ ngt_service_name }} was not found on {{ inventory_hostname }}. Install Nutanix Guest Tools first."
+        success_msg: "{{ ngt_service_name }} is installed (state: {{ ansible_facts.services[ngt_service_name].state | default('unknown') }})"
+
+    - name: Ensure the NGT guest agent is running and enabled
+      ansible.builtin.systemd:
+        name: "{{ ngt_service_name }}"
+        state: started
+        enabled: true
+      when:
+        - ngt_start_service_if_stopped | bool
+        - ansible_facts.services[ngt_service_name].state != 'running'
+
+    - name: Warn if the NGT guest agent is not running (report-only mode)
+      ansible.builtin.debug:
+        msg: "WARNING: {{ ngt_service_name }} is {{ ansible_facts.services[ngt_service_name].state }} on {{ inventory_hostname }}"
+      when:
+        - not (ngt_start_service_if_stopped | bool)
+        - ansible_facts.services[ngt_service_name].state != 'running'
+
+    # ------------------------------------------------------------------
+    # 2. Make sure the log directory exists
+    # ------------------------------------------------------------------
+    - name: Ensure Nutanix log directory exists
+      ansible.builtin.file:
+        path: "{{ ngt_log_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # ------------------------------------------------------------------
+    # 3. Create the scripts
+    # ------------------------------------------------------------------
+    - name: Deploy pre_freeze script
+      ansible.builtin.copy:
+        dest: "{{ ngt_script_dir }}/pre_freeze"
+        owner: root
+        group: root
+        mode: "0700"
+        content: |
+          #!/bin/sh
+          LOG_FILE="{{ ngt_log_file }}"
+
+          echo "$(date '+%Y-%m-%d %H:%M:%S') - START: pre_freeze" > "$LOG_FILE"
+
+          # Flush filesystem buffers
+          sync
+          if [ $? -eq 0 ]; then
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - SUCCESS: sync completed" >> "$LOG_FILE"
+              exit 0
+          else
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - ERROR: sync failed" >> "$LOG_FILE"
+              exit 1
+          fi
+
+    - name: Deploy post_thaw script
+      ansible.builtin.copy:
+        dest: "{{ ngt_script_dir }}/post_thaw"
+        owner: root
+        group: root
+        mode: "0700"
+        content: |
+          #!/bin/sh
+          LOG_FILE="{{ ngt_log_file }}"
+
+          echo "$(date '+%Y-%m-%d %H:%M:%S') - START: post_thaw" >> "$LOG_FILE"
+          echo "$(date '+%Y-%m-%d %H:%M:%S') - SUCCESS: post_thaw completed" >> "$LOG_FILE"
+          exit 0
+
+    # ------------------------------------------------------------------
+    # 4. Check permissions
+    # ------------------------------------------------------------------
+    - name: Stat the quiesce scripts
+      ansible.builtin.stat:
+        path: "{{ ngt_script_dir }}/{{ item }}"
+      loop:
+        - pre_freeze
+        - post_thaw
+      register: ngt_script_stat
+
+    - name: Verify scripts are owned by root with mode 0700
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.pw_name == 'root'
+          - item.stat.mode == '0700'
+        fail_msg: "{{ item.item }} has wrong ownership/permissions ({{ item.stat.pw_name | default('n/a') }} {{ item.stat.mode | default('n/a') }})"
+        success_msg: "{{ item.item }}: owner={{ item.stat.pw_name }} mode={{ item.stat.mode }}"
+      loop: "{{ ngt_script_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not ansible_check_mode
+
+    # ------------------------------------------------------------------
+    # 5. Run the scripts and confirm logging works
+    # ------------------------------------------------------------------
+    - name: Test the scripts and logging
+      when:
+        - ngt_test_scripts | bool
+        - not ansible_check_mode
+      block:
+        - name: Run pre_freeze
+          ansible.builtin.command: "{{ ngt_script_dir }}/pre_freeze"
+          changed_when: false
+
+        - name: Run post_thaw
+          ansible.builtin.command: "{{ ngt_script_dir }}/post_thaw"
+          changed_when: false
+
+        - name: Read quiesce log
+          ansible.builtin.slurp:
+            src: "{{ ngt_log_file }}"
+          register: ngt_log_raw
+
+        - name: Show quiesce log contents
+          ansible.builtin.debug:
+            msg: "{{ (ngt_log_raw.content | b64decode).splitlines() }}"
+
+        - name: Verify the log shows both scripts succeeded
+          ansible.builtin.assert:
+            that:
+              - "'SUCCESS: sync completed' in (ngt_log_raw.content | b64decode)"
+              - "'SUCCESS: post_thaw completed' in (ngt_log_raw.content | b64decode)"
+            fail_msg: "Quiesce log on {{ inventory_hostname }} is missing expected SUCCESS entries"
+            success_msg: "pre_freeze and post_thaw ran and logged successfully on {{ inventory_hostname }}"

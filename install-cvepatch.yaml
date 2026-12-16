@@ -1,182 +1,42 @@
 ---
-- name: Verify CVE-2026-143532 Kernel Compliance
+- name: Check CVE-2026-143532 Kernel Compliance
   hosts: rhel_servers
   become: true
   gather_facts: true
-  serial: 1
 
   vars:
-    cve_id: "CVE-2026-143532"
-
-    # Fixed kernel baselines for verified RHEL minor releases
-    kernel_baselines:
-      "8.10":
-        kernel: "4.18.0-553.200.1.el8_10"
-        advisory: "RHSA-2026:117012"
-      "9.9":
-        kernel: "5.14.0-741.36.1.el9_9"
-        advisory: "RHSA-2026:116455"
+    required_kernels:
+      "8.10": "4.18.0-553.200.1.el8_10"
+      "9.9": "5.14.0-741.36.1.el9_9"
 
   tasks:
-
-    - name: Verify RHEL operating system
-      ansible.builtin.assert:
-        that:
-          - ansible_distribution == "RedHat"
-          - ansible_distribution_major_version in ["8", "9", "10"]
-        fail_msg: "Unsupported operating system"
-
-    - name: Set required kernel baseline
-      ansible.builtin.set_fact:
-        baseline: >-
-          {{ kernel_baselines.get(ansible_distribution_version, {}) }}
-
     - name: Get running kernel
       ansible.builtin.command: uname -r
-      register: running_kernel
+      register: running
       changed_when: false
 
-    - name: Get installed kernel versions
-      ansible.builtin.command:
-        argv:
-          - rpm
-          - -q
-          - --qf
-          - "%{VERSION}-%{RELEASE}.%{ARCH}\n"
-          - kernel-core
-      register: installed_kernels
+    - name: Get newest installed kernel
+      ansible.builtin.shell: "rpm -q kernel-core --last | head -1 | awk '{print $1}'"
+      register: installed
       changed_when: false
-      failed_when: false
 
-    - name: Get default boot kernel
-      ansible.builtin.command: grubby --default-kernel
-      register: default_kernel
-      changed_when: false
-      failed_when: false
-
-    - name: Check system reboot requirement
-      ansible.builtin.command: dnf needs-restarting -r
-      register: reboot_check
-      changed_when: false
-      failed_when: false
-
-    - name: Compare kernel versions using RPM
-      ansible.builtin.shell: |
-        python3 - <<'PY'
-        import json
-        import os
-        import rpm
-
-        required = os.environ.get("REQUIRED_KERNEL", "")
-        running = os.environ["RUNNING_KERNEL"]
-        installed = os.environ.get("INSTALLED_KERNELS", "").splitlines()
-
-        def split_kernel(value):
-            value = value.rsplit(".", 1)[0]
-            version, release = value.split("-", 1)
-            return version, release
-
-        def compare(a, b):
-            av, ar = split_kernel(a)
-            bv, br = split_kernel(b)
-            return rpm.labelCompare(
-                ("0", av, ar),
-                ("0", bv, br)
-            )
-
-        result = {
-            "running": running,
-            "installed": "NONE",
-            "required": required or "NOT CONFIRMED",
-            "running_fixed": False,
-            "installed_fixed": False,
-            "status": "UNKNOWN"
-        }
-
-        if installed:
-            newest = installed[0]
-            for kernel in installed[1:]:
-                if compare(kernel, newest) > 0:
-                    newest = kernel
-            result["installed"] = newest
-
-        if required:
-            # Only compare kernels from the same RHEL stream.
-            stream = split_kernel(required)[1].split(".el")[-1]
-            marker = ".el" + stream
-
-            if marker in running:
-                result["running_fixed"] = (
-                    compare(running, required) >= 0
-                )
-
-            if result["installed"] != "NONE":
-                if marker in result["installed"]:
-                    result["installed_fixed"] = (
-                        compare(result["installed"], required) >= 0
-                    )
-
-            if marker not in running:
-                result["status"] = "UNKNOWN - DIFFERENT KERNEL STREAM"
-            elif result["running_fixed"]:
-                result["status"] = "PATCHED"
-            elif result["installed_fixed"]:
-                result["status"] = "REBOOT REQUIRED"
-            else:
-                result["status"] = "PATCH REQUIRED"
-
-        print(json.dumps(result))
-        PY
-      args:
-        executable: /bin/bash
-      environment:
-        REQUIRED_KERNEL: "{{ baseline.kernel | default('') }}"
-        RUNNING_KERNEL: "{{ running_kernel.stdout }}"
-        INSTALLED_KERNELS: "{{ installed_kernels.stdout }}"
-      register: comparison
-      changed_when: false
-      failed_when: false
-      when: installed_kernels.rc == 0
-
-    - name: Parse comparison results
+    - name: Get required kernel
       ansible.builtin.set_fact:
-        kernel_result: >-
-          {{
-            (comparison.stdout | from_json)
-            if (
-              installed_kernels.rc == 0 and
-              comparison.rc | default(1) == 0
-            )
-            else {
-              'running': running_kernel.stdout,
-              'installed': 'UNKNOWN',
-              'required': baseline.kernel | default('NOT CONFIRMED'),
-              'running_fixed': false,
-              'installed_fixed': false,
-              'status': 'UNKNOWN - VERIFICATION FAILED'
-            }
-          }}
+        required: "{{ required_kernels.get(ansible_distribution_version, 'UNKNOWN') }}"
 
-    - name: Display CVE compliance report
+    - name: Check reboot requirement
+      ansible.builtin.command: dnf needs-restarting -r
+      register: reboot
+      changed_when: false
+      failed_when: false
+
+    - name: Display compliance report
       ansible.builtin.debug:
         msg:
-          - "=============================================="
-          - "CVE COMPLIANCE REPORT"
-          - "=============================================="
           - "HOST: {{ inventory_hostname }}"
           - "OS: RHEL {{ ansible_distribution_version }}"
-          - "CVE: {{ cve_id }}"
-          - "----------------------------------------------"
-          - "RUNNING KERNEL: {{ kernel_result.running }}"
-          - "INSTALLED KERNEL: {{ kernel_result.installed }}"
-          - "REQUIRED KERNEL: {{ kernel_result.required }}"
-          - "----------------------------------------------"
-          - "ADVISORY: {{ baseline.advisory | default('NOT CONFIRMED') }}"
-          - "PATCH INSTALLED: {{ 'YES' if kernel_result.installed_fixed else 'NO / UNKNOWN' }}"
-          - "PATCH ACTIVE: {{ 'YES' if kernel_result.running_fixed else 'NO / UNKNOWN' }}"
-          - "SYSTEM REBOOT REQUIRED: {{ 'YES' if reboot_check.rc == 1 else 'NO' if reboot_check.rc == 0 else 'UNKNOWN' }}"
-          - "----------------------------------------------"
-          - "PATCH STATUS: {{ kernel_result.status }}"
-          - "----------------------------------------------"
-          - "NO CHANGES WERE MADE TO THIS SERVER"
-          - "=============================================="
+          - "Running Kernel: {{ running.stdout }}"
+          - "Installed Kernel: {{ installed.stdout }}"
+          - "Required Kernel: {{ required }}"
+          - "Reboot Required: {{ 'YES' if reboot.rc == 1 else 'NO' if reboot.rc == 0 else 'UNKNOWN' }}"
+          - "Status: {{ 'UNKNOWN - NO BASELINE' if required == 'UNKNOWN' else 'VERIFY KERNEL VERSION AGAINST REQUIRED' }}"

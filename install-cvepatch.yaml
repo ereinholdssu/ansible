@@ -30,6 +30,19 @@
       changed_when: false
       failed_when: false
 
+    - name: Determine patch status
+      ansible.builtin.set_fact:
+        patch_status: >-
+          {% if required == 'UNKNOWN' %}
+          UNKNOWN - NO BASELINE
+          {% elif running.stdout.startswith(required + '.') %}
+          PATCHED
+          {% elif required in installed.stdout %}
+          REBOOT REQUIRED
+          {% else %}
+          PATCH REQUIRED
+          {% endif %}
+
     - name: Display compliance report
       ansible.builtin.debug:
         msg:
@@ -39,4 +52,4 @@
           - "Installed Kernel: {{ installed.stdout }}"
           - "Required Kernel: {{ required }}"
           - "Reboot Required: {{ 'YES' if reboot.rc == 1 else 'NO' if reboot.rc == 0 else 'UNKNOWN' }}"
-          - "Status: {{ 'UNKNOWN - NO BASELINE' if required == 'UNKNOWN' else 'VERIFY KERNEL VERSION AGAINST REQUIRED' }}"
+          - "PATCH STATUS: {{ patch_status | trim }}"

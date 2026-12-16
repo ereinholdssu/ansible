@@ -157,4 +157,26 @@
             }
           }}
 
-    - name: Display
+    - name: Display CVE compliance report
+      ansible.builtin.debug:
+        msg:
+          - "=============================================="
+          - "CVE COMPLIANCE REPORT"
+          - "=============================================="
+          - "HOST: {{ inventory_hostname }}"
+          - "OS: RHEL {{ ansible_distribution_version }}"
+          - "CVE: {{ cve_id }}"
+          - "----------------------------------------------"
+          - "RUNNING KERNEL: {{ kernel_result.running }}"
+          - "INSTALLED KERNEL: {{ kernel_result.installed }}"
+          - "REQUIRED KERNEL: {{ kernel_result.required }}"
+          - "----------------------------------------------"
+          - "ADVISORY: {{ baseline.advisory | default('NOT CONFIRMED') }}"
+          - "PATCH INSTALLED: {{ 'YES' if kernel_result.installed_fixed else 'NO / UNKNOWN' }}"
+          - "PATCH ACTIVE: {{ 'YES' if kernel_result.running_fixed else 'NO / UNKNOWN' }}"
+          - "SYSTEM REBOOT REQUIRED: {{ 'YES' if reboot_check.rc == 1 else 'NO' if reboot_check.rc == 0 else 'UNKNOWN' }}"
+          - "----------------------------------------------"
+          - "PATCH STATUS: {{ kernel_result.status }}"
+          - "----------------------------------------------"
+          - "NO CHANGES WERE MADE TO THIS SERVER"
+          - "=============================================="

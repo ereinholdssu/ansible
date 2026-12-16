@@ -1,6 +1,6 @@
 ---
 - name: Check CVE-2026-143532 Kernel Compliance
-  hosts: rhel_servers
+  hosts: all
   become: true
   gather_facts: true
 

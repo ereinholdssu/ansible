@@ -1,0 +1,44 @@
+---
+- name: Apply RHSA-2026:116455 Without Reboot
+  hosts: rhel_servers
+  become: true
+  gather_facts: false
+
+  vars:
+    advisory_id: "RHSA-2026:116455"
+
+  tasks:
+
+    - name: Record currently running kernel
+      ansible.builtin.command: uname -r
+      register: kernel_before
+      changed_when: false
+
+    - name: Apply specific Red Hat security advisory
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_only: true
+        update_cache: true
+        advisory: "{{ advisory_id }}"
+      register: patch_result
+
+    - name: Check installed default kernel
+      ansible.builtin.command: grubby --default-kernel
+      register: default_kernel
+      changed_when: false
+
+    - name: Check whether reboot is required
+      ansible.builtin.command: dnf needs-restarting -r
+      register: reboot_check
+      changed_when: false
+      failed_when: reboot_check.rc not in [0, 1]
+
+    - name: Display patch and reboot status
+      ansible.builtin.debug:
+        msg:
+          - "Advisory: {{ advisory_id }}"
+          - "Packages updated: {{ patch_result.changed }}"
+          - "Running kernel: {{ kernel_before.stdout }}"
+          - "Default kernel: {{ default_kernel.stdout }}"
+          - "REBOOT REQUIRED: {{ 'YES' if reboot_check.rc == 1 else 'NO' }}"
